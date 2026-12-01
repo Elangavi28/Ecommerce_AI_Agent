@@ -21,7 +21,6 @@ from database.services import (
     CatalogService, CartService, CheckoutService, OrderService, ChatHistoryService
 )
 from backend.auth import hash_password, verify_password, create_access_token, get_current_user, require_current_user
-from agents.crew import run_shopping_crew
 
 app = FastAPI(
     title="E-commerce AI Shopping Assistant API",
@@ -40,8 +39,19 @@ app.add_middleware(
 
 
 # -------------------------------------------------------------
-# Health Check Endpoint
+# Root & Health Check Endpoints
 # -------------------------------------------------------------
+
+@app.get("/", tags=["Health"])
+async def root():
+    """Root landing endpoint for Vercel and uptime checks."""
+    return {
+        "status": "ok",
+        "service": "E-commerce AI Shopping Assistant API",
+        "docs": "/docs",
+        "health": "/health"
+    }
+
 
 @app.get("/health", tags=["Health"])
 async def health_check(session: AsyncSession = Depends(get_db)):
@@ -150,7 +160,8 @@ async def chat(
 
     is_confirmed = bool(req_extra.get("confirmed") or getattr(req, "confirmed", False) or confirmed)
 
-    # 4. Run CrewAI in worker thread to prevent blocking FastAPI's async loop
+    # 4. Lazy-import & run CrewAI in worker thread to prevent cold-start crashes and avoid blocking FastAPI's async loop
+    from agents.crew import run_shopping_crew
     agent_response = await asyncio.to_thread(
         run_shopping_crew,
         user_id=current_user.id,

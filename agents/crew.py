@@ -1,12 +1,18 @@
 import os
+import tempfile
+
 os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
 os.environ["OTEL_SDK_DISABLED"] = "true"
-if os.getenv("VERCEL"):
-    os.environ.setdefault("HOME", "/tmp")
-    os.environ.setdefault("XDG_CONFIG_HOME", "/tmp/.config")
-    os.environ.setdefault("XDG_DATA_HOME", "/tmp/.local/share")
-    os.environ.setdefault("XDG_CACHE_HOME", "/tmp/.cache")
-    os.environ.setdefault("CREWAI_STORAGE_DIR", "/tmp/crewai")
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+if os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+    _writable_tmp = "/tmp" if os.name != "nt" else tempfile.gettempdir()
+    # Overwrite HOME & XDG dirs unconditionally because serverless runtimes set HOME to a read-only path
+    os.environ["HOME"] = _writable_tmp
+    os.environ["XDG_CONFIG_HOME"] = os.path.join(_writable_tmp, ".config")
+    os.environ["XDG_DATA_HOME"] = os.path.join(_writable_tmp, ".local", "share")
+    os.environ["XDG_CACHE_HOME"] = os.path.join(_writable_tmp, ".cache")
+    os.environ["CREWAI_STORAGE_DIR"] = os.path.join(_writable_tmp, "crewai")
 import json
 import logging
 from typing import List, Dict, Any, Optional
