@@ -51,6 +51,16 @@ class APIClient:
             resp.raise_for_status()
             return resp.json()
 
+    def get_me(self, token: str) -> Optional[Dict[str, Any]]:
+        if not token:
+            return None
+        try:
+            with httpx.Client(base_url=self.base_url, timeout=5.0) as client:
+                resp = client.get("/auth/me", headers=self._headers(token))
+                return resp.json() if resp.status_code == 200 else None
+        except Exception:
+            return None
+
     def health(self) -> Dict[str, Any]:
         with httpx.Client(base_url=self.base_url, timeout=5.0) as client:
             return client.get("/health").json()

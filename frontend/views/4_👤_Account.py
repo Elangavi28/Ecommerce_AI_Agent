@@ -4,13 +4,24 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from api_client import api
+from auth_helper import (
+    restore_session,
+    hide_sidebar_css,
+    sync_auth_cookie,
+    set_authenticated_user,
+    logout_user,
+)
 
-st.set_page_config(page_title="Account", page_icon="👤", layout="wide")
+is_auth = restore_session()
+
+if not is_auth:
+    hide_sidebar_css()
+    sync_auth_cookie()
 
 st.title("👤 Customer Account")
 
 # If already logged in
-if st.session_state.get("token") and st.session_state.get("user"):
+if is_auth:
     user = st.session_state.user
     with st.container(border=True):
         st.subheader("Your Profile")
@@ -21,25 +32,11 @@ if st.session_state.get("token") and st.session_state.get("user"):
         
         st.divider()
         if st.button("🚪 Sign Out", type="secondary"):
-            st.session_state.token = None
-            st.session_state.user = None
-            st.session_state.messages = []
-            st.session_state.session_id = None
+            logout_user()
             st.toast("Signed out successfully.")
             st.rerun()
 
 else:
-    # Not logged in - hide sidebar until signed in
-    st.markdown("""
-    <style>
-        [data-testid="stSidebar"], 
-        [data-testid="stSidebarCollapsedControl"], 
-        section[data-testid="stSidebar"] {
-            display: none !important;
-        }
-    </style>
-    """, unsafe_allow_html=True)
-
     _, col_auth, _ = st.columns([1, 2, 1])
     with col_auth:
         with st.container(border=True):
@@ -54,8 +51,7 @@ else:
                 if st.button("Sign In", type="primary", use_container_width=True, key="page_btn_signin"):
                     try:
                         res = api.login(login_email.strip(), login_pw)
-                        st.session_state.token = res["access_token"]
-                        st.session_state.user = res["user"]
+                        set_authenticated_user(res)
                         st.success(f"Welcome back, {res['user']['name']}!")
                         st.rerun()
                     except Exception as e:
@@ -75,8 +71,7 @@ else:
                     else:
                         try:
                             res = api.register(reg_name.strip(), reg_email.strip().lower(), reg_pw)
-                            st.session_state.token = res["access_token"]
-                            st.session_state.user = res["user"]
+                            set_authenticated_user(res)
                             st.success(f"Account created successfully for {res['user']['name']}!")
                             st.rerun()
                         except Exception as e:

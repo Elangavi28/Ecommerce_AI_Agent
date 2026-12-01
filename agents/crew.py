@@ -11,32 +11,176 @@ import re
 litellm.telemetry = False
 litellm.suppress_debug_info = True
 
+logger = logging.getLogger("crewai.ecommerce")
+
 # Monkey patch litellm to format tool_calls into CrewAI ReAct actions when content is None
+# and recover when Groq rejects native tool calls with tool_use_failed (tool_choice=none).
 _original_litellm_completion = litellm.completion
 
+
+def _normalize_tool_args(raw_args: Any) -> str:
+    """Normalize tool arguments into a valid JSON string."""
+    if raw_args is None:
+        return "{}"
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return "{}"
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return json.dumps(parsed)
+        except Exception:
+            return stripped
+        return stripped
+    if isinstance(raw_args, dict):
+        return json.dumps(raw_args)
+    return "{}"
+
+
+def _parse_tool_call_from_text(text: str) -> Optional[tuple[str, str]]:
+    """Extract (tool_name, args_json_str) from JSON, XML, or ReAct text blocks."""
+    if not text:
+        return None
+
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(text):
+        brace_pos = text.find("{", idx)
+        if brace_pos == -1:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(text, brace_pos)
+            if isinstance(obj, dict):
+                tool_name = obj.get("name") or obj.get("tool") or obj.get("Action") or obj.get("action")
+                if tool_name and isinstance(tool_name, str):
+                    raw_args = (
+                        obj["arguments"] if "arguments" in obj
+                        else obj["tool_input"] if "tool_input" in obj
+                        else obj["Action Input"] if "Action Input" in obj
+                        else obj.get("action_input", {})
+                    )
+                    return tool_name.strip(), _normalize_tool_args(raw_args)
+            idx = end_pos
+            continue
+        except Exception:
+            idx = brace_pos + 1
+
+    # Pattern 2: XML-style <function=tool_name>{...}</function>
+    m_xml = re.search(r'<function=([a-zA-Z0-9_]+)>\s*(\{.*?\})\s*</function>', text, re.DOTALL)
+    if m_xml:
+        return m_xml.group(1).strip(), _normalize_tool_args(m_xml.group(2))
+
+    # Pattern 3: Plain-text ReAct Action / Action Input inside reasoning
+    m_act = re.search(r'Action:\s*([a-zA-Z0-9_]+)', text)
+    if m_act:
+        m_inp = re.search(r'Action Input:\s*(\{.*\})', text, re.DOTALL)
+        return m_act.group(1).strip(), _normalize_tool_args(m_inp.group(1) if m_inp else "{}")
+
+    return None
+
+
+def _extract_groq_failed_tool_call(error_text: str) -> Optional[tuple[str, str]]:
+    """Extract (tool_name, args_json_str) from Groq's tool_use_failed error payload."""
+    if not error_text:
+        return None
+    if "tool_use_failed" not in error_text and "Tool choice is none" not in error_text:
+        return None
+
+    failed_gen = ""
+    brace_start = error_text.find("{")
+    brace_end = error_text.rfind("}")
+    if brace_start != -1 and brace_end > brace_start:
+        try:
+            err_payload = json.loads(error_text[brace_start:brace_end + 1])
+            failed_gen = err_payload.get("error", {}).get("failed_generation", "")
+        except Exception:
+            pass
+
+    if not failed_gen:
+        m_fg = re.search(r'"failed_generation"\s*:\s*"(.*)"\s*\}\s*\}', error_text, re.DOTALL)
+        if m_fg:
+            failed_gen = m_fg.group(1).encode("utf-8").decode("unicode_escape", errors="ignore")
+
+    return _parse_tool_call_from_text(failed_gen)
+
+
+def _build_react_model_response(model_name: str, tool_name: str, args_str: str) -> Any:
+    """Build a synthetic litellm ModelResponse containing CrewAI ReAct Action text."""
+    react_text = (
+        f"Thought: I will use {tool_name} to assist the customer.\n"
+        f"Action: {tool_name}\n"
+        f"Action Input: {args_str}"
+    )
+    return litellm.ModelResponse(
+        id="groq-tool-recovered",
+        model=model_name or "groq/openai/gpt-oss-120b",
+        choices=[
+            litellm.Choices(
+                index=0,
+                finish_reason="stop",
+                message=litellm.Message(role="assistant", content=react_text),
+            )
+        ],
+    )
+
+
 def _patched_litellm_completion(*args, **kwargs):
-    res = _original_litellm_completion(*args, **kwargs)
+    try:
+        res = _original_litellm_completion(*args, **kwargs)
+    except Exception as exc:
+        err_text = str(exc)
+        extracted = _extract_groq_failed_tool_call(err_text)
+        if extracted:
+            tool_name, args_str = extracted
+            logger.info(f"Recovered Groq tool_use_failed into ReAct action: {tool_name}")
+            return _build_react_model_response(kwargs.get("model", ""), tool_name, args_str)
+
+        # If Groq raised tool_use_failed with unparseable failed_generation, retry once with plain-text ReAct instruction
+        if ("tool_use_failed" in err_text or "Tool choice is none" in err_text) and isinstance(kwargs.get("messages"), list):
+            retry_kwargs = dict(kwargs)
+            retry_msgs = [dict(m) if isinstance(m, dict) else m for m in kwargs["messages"]]
+            retry_msgs.append({
+                "role": "user",
+                "content": (
+                    "IMPORTANT: Do NOT use native function/tool calling. "
+                    "Respond ONLY in plain text using CrewAI ReAct format: "
+                    "'Thought: ...\\nAction: <tool_name>\\nAction Input: <json>' or 'Thought: ...\\nFinal Answer: ...'."
+                )
+            })
+            retry_kwargs["messages"] = retry_msgs
+            try:
+                res = _original_litellm_completion(*args, **retry_kwargs)
+            except Exception as retry_exc:
+                extracted_retry = _extract_groq_failed_tool_call(str(retry_exc))
+                if extracted_retry:
+                    tool_name, args_str = extracted_retry
+                    return _build_react_model_response(kwargs.get("model", ""), tool_name, args_str)
+                raise retry_exc
+        else:
+            raise
+
     try:
         if hasattr(res, "choices") and res.choices:
             msg = res.choices[0].message
             content = getattr(msg, "content", None)
-            
+
             # 1. When Groq returns tool_calls and empty content, format as clean ReAct without reasoning leakage
             if getattr(msg, "tool_calls", None) and (not content or content.strip() == ""):
                 tc = msg.tool_calls[0]
                 msg.content = f"Thought: I will use {tc.function.name} to check the store catalog.\nAction: {tc.function.name}\nAction Input: {tc.function.arguments}"
-            
+
             # 2. When content is empty and no tool_calls, check if model embedded an Action in reasoning
             elif not content or content.strip() == "":
                 reasoning = getattr(msg, "reasoning", "") or ""
-                act_m = re.search(r'["\'](?:Action|action)["\']\s*:\s*["\'](\w+)["\']', reasoning)
-                inp_m = re.search(r'["\'](?:Action Input|action_input)["\']\s*:\s*(\{[^}]*\}|"[^"]*")', reasoning)
-                if act_m:
-                    act = act_m.group(1)
-                    inp = inp_m.group(1) if inp_m else "{}"
+                parsed_action = _parse_tool_call_from_text(reasoning)
+                if parsed_action:
+                    act, inp = parsed_action
                     msg.content = f"Thought: I will use {act} to assist the customer.\nAction: {act}\nAction Input: {inp}"
+                elif "Final Answer:" in reasoning:
+                    msg.content = reasoning[reasoning.index("Final Answer:"):]
                 else:
-                    msg.content = "Here are the top products matching your request from our catalog."
+                    msg.content = "Final Answer: Here are the matching details from our store."
     except Exception as e:
         logger.warning(f"Error in litellm patch: {e}")
     return res
@@ -44,10 +188,13 @@ def _patched_litellm_completion(*args, **kwargs):
 litellm.completion = _patched_litellm_completion
 
 def clean_agent_reply(text: str) -> str:
-    """Removes any leaked internal ReAct thought, action prompts, or curly JSON blocks."""
+    """Removes any leaked internal ReAct thought, action prompts, or curly JSON blocks, and enforces INR (₹)."""
     if not text:
         return ""
     text = re.sub(r'\{[^{}]*"(?:Thought|Action)"[^{}]*\}', '', text, flags=re.DOTALL)
+    # Replace any stray USD / dollar signs with Indian Rupee (₹)
+    text = text.replace("$", "₹")
+    text = re.sub(r'\bUSD\b', 'INR', text, flags=re.IGNORECASE)
     lines = []
     for line in text.splitlines():
         line_s = line.strip()
@@ -87,8 +234,6 @@ from agents.tools import (
 from database.schemas import AgentResponse
 from mcp_server.server import get_cart as mcp_get_cart
 
-logger = logging.getLogger("crewai.ecommerce")
-
 # -------------------------------------------------------------
 # LLM Setup via Groq
 # -------------------------------------------------------------
@@ -108,6 +253,12 @@ specialist_llm = LLM(
     temperature=0.1
 )
 
+STORE_MANDATE = (
+    "STORE CURRENCY & REAL PRODUCTS MANDATE: "
+    "All prices in this Indian store are strictly in Indian Rupees (₹ / INR) — NEVER use '$' or USD. "
+    "ONLY present real products returned by your catalog tools; never invent product names or prices."
+)
+
 
 # -------------------------------------------------------------
 # Specialist Agents Setup
@@ -116,8 +267,9 @@ specialist_llm = LLM(
 def build_search_agent() -> Agent:
     return Agent(
         role="Product Search Specialist",
-        goal="Search and present products accurately from the catalog matching user query, filters, or budget.",
+        goal="Search and present products accurately from the catalog matching user query, filters, or budget in Indian Rupees (₹).",
         backstory=(
+            f"{STORE_MANDATE} "
             "You are a dedicated e-commerce catalog specialist. You never guess product prices, names, or stock quantities. "
             "You always use search_products, get_product_details, list_categories, and check_stock to get truthful facts."
         ),
@@ -131,12 +283,13 @@ def build_search_agent() -> Agent:
 def build_recommendation_agent() -> Agent:
     return Agent(
         role="Product Recommendation Specialist",
-        goal="Provide tailored, attractive, and relevant product suggestions based on customer desires and cart items.",
+        goal="Provide tailored, attractive, and relevant product suggestions from our catalog in Indian Rupees (₹).",
         backstory=(
-            "You are a skilled shopping stylist. You use get_recommendations, get_product_details, and get_cart to propose "
-            "items that complement what the customer likes."
+            f"{STORE_MANDATE} "
+            "You are a skilled shopping stylist. You use get_recommendations, search_products, get_product_details, and get_cart to propose "
+            "real catalog items that complement what the customer likes."
         ),
-        tools=[get_recommendations_tool, get_product_details_tool, get_cart_tool],
+        tools=[get_recommendations_tool, search_products_tool, get_product_details_tool, get_cart_tool],
         llm=specialist_llm,
         max_iter=3,
         verbose=False
@@ -146,13 +299,14 @@ def build_recommendation_agent() -> Agent:
 def build_cart_agent() -> Agent:
     return Agent(
         role="Cart Specialist",
-        goal="Accurately manage the customer's cart: add, update quantities, remove items, or view current cart.",
+        goal="Accurately manage the customer's cart: add, update quantities, remove items, apply promo coupons, or view current cart in Indian Rupees (₹).",
         backstory=(
+            f"{STORE_MANDATE} "
             "You are the precise cart manager. You never make up totals or prices. All cart mutations are done through "
-            "add_to_cart, update_cart_item, remove_from_cart, clear_cart, and get_cart tools. If the user refers to an item vaguely "
+            "add_to_cart, update_cart_item, remove_from_cart, clear_cart, apply_coupon, and get_cart tools. If the user refers to an item vaguely "
             "and you don't know the ID, look it up or ask a clarifying question."
         ),
-        tools=[get_cart_tool, add_to_cart_tool, update_cart_item_tool, remove_from_cart_tool, clear_cart_tool, search_products_tool],
+        tools=[get_cart_tool, add_to_cart_tool, update_cart_item_tool, remove_from_cart_tool, clear_cart_tool, apply_coupon_tool, search_products_tool],
         llm=specialist_llm,
         max_iter=4,
         verbose=False
@@ -162,10 +316,11 @@ def build_cart_agent() -> Agent:
 def build_checkout_agent() -> Agent:
     return Agent(
         role="Checkout & Order Specialist",
-        goal="Validate cart readiness, apply discount coupons, process confirmed orders, and provide real-time order tracking.",
+        goal="Validate cart readiness, apply discount coupons, process confirmed orders, and provide real-time order tracking in Indian Rupees (₹).",
         backstory=(
+            f"{STORE_MANDATE} "
             "You are an order and checkout specialist. You never place an unconfirmed order; if not confirmed, you inform the customer "
-            "of the total and ask for confirmation. You use validate_cart, apply_coupon, create_order, get_order_status, and list_orders."
+            "of the total in Indian Rupees (₹) and ask for confirmation. You use validate_cart, apply_coupon, create_order, get_order_status, and list_orders."
         ),
         tools=[validate_cart_tool, apply_coupon_tool, create_order_tool, get_order_status_tool, list_orders_tool, get_cart_tool],
         llm=specialist_llm,
@@ -177,8 +332,9 @@ def build_checkout_agent() -> Agent:
 def build_support_agent() -> Agent:
     return Agent(
         role="Customer Support Specialist",
-        goal="Answer customer questions about returns, shipping, payment methods, warranty, and FAQs using verified store policy.",
+        goal="Answer customer questions about returns, shipping across India, payment methods, warranty, and FAQs using verified store policy.",
         backstory=(
+            f"{STORE_MANDATE} "
             "You are a friendly customer service agent. You always look up store policy via get_policy and search_faq to give 100% accurate information."
         ),
         tools=[get_policy_tool, search_faq_tool],
@@ -213,6 +369,8 @@ def classify_user_intent(message: str, chat_history: List[Dict[str, str]]) -> In
         f"Latest User Message: \"{message}\"\n\n"
         f"Classify the intent into EXACTLY ONE of the following: "
         f"['search', 'recommend', 'cart', 'checkout', 'order_status', 'support', 'small_talk'].\n"
+        f"Note: Use 'checkout' for applying coupons/promo codes (e.g. 'apply coupon WELCOME10 to my cart') or placing/confirming orders. "
+        f"Use 'cart' for adding, updating, removing, clearing, or viewing items in the cart.\n"
         f"Extract any product query, product ID, quantity, coupon code, or order ID mentioned.\n"
         f"Return ONLY valid JSON matching this schema:\n"
         f'{{"intent": "...", "product_query": "...", "product_id": null, "quantity": 1, "coupon_code": null, "order_id": null, "is_confirmation": false}}'
@@ -233,9 +391,11 @@ def classify_user_intent(message: str, chat_history: List[Dict[str, str]]) -> In
         msg_lower = message.lower()
         if any(w in msg_lower for w in ["hi", "hello", "hey", "who are you", "what can you do"]):
             return IntentClassification(intent="small_talk")
+        if any(w in msg_lower for w in ["checkout", "place order", "coupon", "promo", "discount code"]):
+            return IntentClassification(intent="checkout")
         if any(w in msg_lower for w in ["cart", "add", "remove", "delete", "clear cart"]):
             return IntentClassification(intent="cart")
-        if any(w in msg_lower for w in ["checkout", "order", "buy", "place order", "coupon", "promo"]):
+        if any(w in msg_lower for w in ["buy", "order"]) and "where" not in msg_lower and "track" not in msg_lower:
             return IntentClassification(intent="checkout")
         if any(w in msg_lower for w in ["where is my order", "track", "status of order", "orders"]):
             return IntentClassification(intent="order_status")
@@ -298,10 +458,11 @@ def run_shopping_crew(
             task = Task(
                 description=(
                     f"Customer requested: '{message}'.\n"
-                    f"Use search_products or list_categories tools to find relevant items. "
-                    f"Present 2-4 best products with names, prices, and brief reasons."
+                    f"Use search_products or list_categories tools to find ONLY items that strictly match what the customer asked for. "
+                    f"If the customer asked for a specific product (e.g., T-shirt), ONLY present matching items and NEVER include unrelated items or categories. "
+                    f"Present the matching products with names, prices in Indian Rupees (₹), and brief reasons."
                 ),
-                expected_output="A helpful, friendly summary of the matching products found.",
+                expected_output="A helpful, friendly summary of ONLY the matching products found.",
                 agent=agent
             )
             crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
@@ -324,10 +485,10 @@ def run_shopping_crew(
             task = Task(
                 description=(
                     f"Customer asked for recommendations: '{message}'.\n"
-                    f"Use get_recommendations and get_product_details tools to suggest great items. "
-                    f"Explain why each recommendation fits their interest."
+                    f"Use get_recommendations, search_products, and get_product_details tools to suggest great items matching their request. "
+                    f"If they specified a product type (e.g. T-shirt), recommend ONLY that product type. Explain why each fits their interest in Indian Rupees (₹)."
                 ),
-                expected_output="Friendly recommendation list with product names, prices and highlights.",
+                expected_output="Friendly recommendation list with matching product names, prices in Indian Rupees (₹), and highlights.",
                 agent=agent
             )
             crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
@@ -335,7 +496,10 @@ def run_shopping_crew(
             reply_text = str(crew_result)
 
             try:
-                recs_json = get_recommendations_tool.func(product_id=intent_info.product_id)
+                recs_json = get_recommendations_tool.func(
+                    product_id=intent_info.product_id,
+                    query=intent_info.product_query or message
+                )
                 structured_data = json.loads(recs_json)
                 if isinstance(structured_data, list) and structured_data:
                     data_type = "products"
@@ -349,12 +513,12 @@ def run_shopping_crew(
                 description=(
                     f"Customer wants to manage their cart: '{message}'.\n"
                     f"Available details: product_query='{intent_info.product_query}', product_id={intent_info.product_id}, "
-                    f"quantity={intent_info.quantity}, confirmed={confirmed}.\n"
+                    f"quantity={intent_info.quantity}, coupon_code='{intent_info.coupon_code}', confirmed={confirmed}.\n"
                     f"If user wants to add an item but gave a name instead of ID, search for it first to get the correct product_id, "
-                    f"then call add_to_cart. If they want to view cart, call get_cart. "
-                    f"Respond with a clear, concise confirmation of the cart state."
+                    f"then call add_to_cart. If a coupon code is mentioned, call apply_coupon. If they want to view cart, call get_cart. "
+                    f"Respond with a clear, concise confirmation of the cart state in Indian Rupees (₹)."
                 ),
-                expected_output="Clear description of the action taken and current cart total.",
+                expected_output="Clear description of the action taken and current cart total in Indian Rupees (₹).",
                 agent=agent
             )
             crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)

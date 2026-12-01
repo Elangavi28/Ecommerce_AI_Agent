@@ -33,7 +33,7 @@ def format_timeline_datetime(dt: Optional[datetime]) -> str:
         return ""
     return local_dt.strftime("%b %d, %I:%M %p")
 
-from sqlalchemy import select, update, delete, func, or_
+from sqlalchemy import select, update, delete, func, or_, and_, cast, String
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -64,63 +64,126 @@ class CatalogService:
         joined_cat = False
         if query:
             q_raw = query.strip().lower()
-            stop_words = {"all", "branded", "the", "a", "an", "for", "with", "show", "me", "find", "get", "please", "some", "our", "items", "item", "products", "product", "collection"}
-            words = [w for w in re.findall(r'[a-zA-Z0-9]+', q_raw) if w not in stop_words]
+            # Normalize multi-word variations like "t shirt", "t-shirts", "tshirt", "tee" -> "t-shirt"
+            q_norm = re.sub(r'\bt[\s\-]*shirts?\b', 't-shirt', q_raw)
+            q_norm = re.sub(r'\btees?\b', 't-shirt', q_norm)
+
+            stop_words = {
+                "all", "branded", "the", "a", "an", "for", "with", "show", "me", "find",
+                "get", "please", "some", "our", "items", "item", "products", "product",
+                "collection", "only", "just", "want", "need", "ask", "looking", "buy",
+                "search", "top", "best", "good", "in", "stock", "available", "cheap",
+                "budget", "price", "under", "below", "above", "of", "to", "i", "any",
+                "display", "give", "present", "one", "pair", "type", "types", "kind"
+            }
+            tokens = re.findall(r'[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*', q_norm)
+            words = [w for w in tokens if w not in stop_words and len(w) >= 2]
             if not words:
-                words = [q_raw]
+                words = [t for t in tokens if len(t) >= 2] or [q_norm]
 
-            synonym_categories = []
-            if any(w in ("shoes", "shoe", "sneakers", "sneaker", "footwear", "running", "kicks", "boots", "boot") for w in words):
-                synonym_categories.append("footwear")
-            if any(w in ("clothes", "clothing", "apparel", "wear", "shirt", "shirts", "tee", "tees", "hoodie", "hoodies", "jeans", "pants") for w in words):
-                synonym_categories.append("clothing")
-            if any(w in ("electronics", "electronic", "gadgets", "audio", "headphones", "speaker", "watch", "keyboard") for w in words):
-                synonym_categories.append("electronics")
-            if any(w in ("accessories", "accessory", "wallet", "backpack", "sunglasses", "glasses") for w in words):
-                synonym_categories.append("accessories")
-            if any(w in ("home", "kitchen", "mug", "bottle", "cup") for w in words):
-                synonym_categories.append("home & kitchen")
+            category_synonyms = {
+                "shoes": "footwear",
+                "shoe": "footwear",
+                "sneakers": "footwear",
+                "sneaker": "footwear",
+                "footwear": "footwear",
+                "kicks": "footwear",
+                "clothes": "clothing",
+                "clothing": "clothing",
+                "apparel": "clothing",
+                "wear": "clothing",
+                "outfits": "clothing",
+                "electronics": "electronics",
+                "electronic": "electronics",
+                "gadgets": "electronics",
+                "tech": "electronics",
+                "accessories": "accessories",
+                "accessory": "accessories",
+                "home": "home & kitchen",
+                "kitchen": "home & kitchen",
+            }
+            item_nouns = {
+                "t-shirt", "shirt", "shirts", "hoodie", "hoodies", "jeans",
+                "headphones", "headphone", "speaker", "speakers", "watch", "watches",
+                "smartwatch", "keyboard", "keyboards", "backpack", "backpacks",
+                "sunglasses", "glasses", "wallet", "wallets", "mug", "mugs",
+                "bottle", "bottles", "flask", "shoe", "shoes", "sneaker", "sneakers"
+            }
 
-            conditions = [
-                func.lower(Product.name).like(f"%{q_raw}%"),
-                func.lower(Product.description).like(f"%{q_raw}%")
-            ]
-            for w in words:
-                conditions.append(func.lower(Product.name).like(f"%{w}%"))
-                conditions.append(func.lower(Product.description).like(f"%{w}%"))
-                conditions.append(func.lower(Product.sku).like(f"%{w}%"))
-
-            if synonym_categories:
+            if any(w in category_synonyms for w in words):
                 stmt = stmt.join(Product.category)
                 joined_cat = True
-                conditions.append(func.lower(Category.name).in_(synonym_categories))
 
-            stmt = stmt.where(or_(*conditions))
+            def _build_word_clause(w: str):
+                if w == "t-shirt":
+                    return or_(
+                        func.lower(Product.name).like("%t-shirt%"),
+                        func.lower(Product.description).like("%t-shirt%"),
+                        func.lower(Product.sku).like("%-tee-%"),
+                    )
+                if w in category_synonyms:
+                    cat_target = category_synonyms[w]
+                    return or_(
+                        func.lower(Category.name) == cat_target,
+                        func.lower(Product.name).like(f"%{w}%"),
+                        func.lower(Product.description).like(f"%{w}%"),
+                    )
+                variants = [w]
+                if w.endswith("s") and len(w) > 3 and not w.endswith(("ss", "us", "is")) and w != "jeans":
+                    variants.append(w[:-1])
+                term_conds = []
+                for v in variants:
+                    term_conds.extend([
+                        func.lower(Product.name).like(f"%{v}%"),
+                        func.lower(Product.description).like(f"%{v}%"),
+                        func.lower(Product.sku).like(f"%{v}%"),
+                        func.lower(cast(Product.attributes, String)).like(f"%{v}%"),
+                    ])
+                return or_(*term_conds)
 
-        if category:
-            if not joined_cat:
-                stmt = stmt.join(Product.category)
-            stmt = stmt.where(func.lower(Category.name).like(f"%{category.strip().lower()}%"))
-        elif category_id:
-            stmt = stmt.where(Product.category_id == category_id)
-
-        if min_price is not None:
-            stmt = stmt.where(Product.price >= Decimal(str(min_price)))
-        if max_price is not None:
-            stmt = stmt.where(Product.price <= Decimal(str(max_price)))
-
-        if sort == "price_asc":
-            stmt = stmt.order_by(Product.price.asc())
-        elif sort == "price_desc":
-            stmt = stmt.order_by(Product.price.desc())
-        elif sort == "rating_desc":
-            stmt = stmt.order_by(Product.rating.desc())
+            word_clauses = [_build_word_clause(w) for w in words]
+            noun_clauses = [_build_word_clause(w) for w in words if (w in item_nouns or w in category_synonyms)]
+            stmt_strict = stmt.where(and_(*word_clauses))
+            strict_applied = True
         else:
-            stmt = stmt.order_by(Product.id.asc())
+            stmt_strict = stmt
+            word_clauses = []
+            noun_clauses = []
+            strict_applied = False
 
-        stmt = stmt.limit(limit)
-        result = await session.execute(stmt)
+        def _apply_common_filters(base_stmt, has_cat_join: bool):
+            if category:
+                if not has_cat_join:
+                    base_stmt = base_stmt.join(Product.category)
+                base_stmt = base_stmt.where(func.lower(Category.name).like(f"%{category.strip().lower()}%"))
+            elif category_id:
+                base_stmt = base_stmt.where(Product.category_id == category_id)
+
+            if min_price is not None:
+                base_stmt = base_stmt.where(Product.price >= Decimal(str(min_price)))
+            if max_price is not None:
+                base_stmt = base_stmt.where(Product.price <= Decimal(str(max_price)))
+
+            if sort == "price_asc":
+                base_stmt = base_stmt.order_by(Product.price.asc())
+            elif sort == "price_desc":
+                base_stmt = base_stmt.order_by(Product.price.desc())
+            elif sort == "rating_desc":
+                base_stmt = base_stmt.order_by(Product.rating.desc())
+            else:
+                base_stmt = base_stmt.order_by(Product.id.asc())
+
+            return base_stmt.limit(limit)
+
+        result = await session.execute(_apply_common_filters(stmt_strict, joined_cat))
         products = result.scalars().all()
+
+        # Fallback only on core product nouns/categories (or OR if no core noun was present)
+        if not products and strict_applied and len(word_clauses) > 1:
+            fb_clauses = noun_clauses if noun_clauses else word_clauses
+            fb_filter = and_(*fb_clauses) if noun_clauses else or_(*fb_clauses)
+            res_fb = await session.execute(_apply_common_filters(stmt.where(fb_filter), joined_cat))
+            products = res_fb.scalars().all()
 
         return [
             {
@@ -190,8 +253,24 @@ class CatalogService:
         session: AsyncSession,
         product_id: Optional[int] = None,
         user_id: Optional[str] = None,
+        query: Optional[str] = None,
         limit: int = 4
     ) -> List[Dict[str, Any]]:
+        if query and not product_id:
+            matched = await CatalogService.search_products(session=session, query=query, sort="rating_desc", limit=limit)
+            if matched:
+                return [
+                    {
+                        "id": p["id"],
+                        "name": p["name"],
+                        "price": float(p["price"]),
+                        "rating": float(p.get("rating", 4.5)),
+                        "category_name": p.get("category_name", ""),
+                        "image_url": p.get("image_url", ""),
+                        "reason": f"Top-rated match for '{query}'"
+                    }
+                    for p in matched
+                ]
         # Recommendation logic:
         # 1. If product_id provided, recommend other items in the same category
         # 2. If user_id provided, look at items in cart or past orders and recommend complementary categories

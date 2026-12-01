@@ -46,17 +46,21 @@ def test_cart_workflow():
     # Clear cart first
     client.post("/cart/clear?confirmed=true", headers=headers)
 
-    # Add item
-    add_resp = client.post("/cart/items", json={"product_id": prod_id, "quantity": 1}, headers=headers)
-    assert add_resp.status_code == 200
-    assert len(add_resp.json()["items"]) >= 1
+    try:
+        # Add item
+        add_resp = client.post("/cart/items", json={"product_id": prod_id, "quantity": 1}, headers=headers)
+        assert add_resp.status_code == 200
+        assert len(add_resp.json()["items"]) >= 1
 
-    # Get cart with coupon
-    cart_resp = client.get("/cart?coupon_code=WELCOME10", headers=headers)
-    assert cart_resp.status_code == 200
-    cart_data = cart_resp.json()
-    assert cart_data["discount"] > 0
-    print("Cart workflow successful. Total after discount: ₹", cart_data["total"])
+        # Get cart with coupon
+        cart_resp = client.get("/cart?coupon_code=WELCOME10", headers=headers)
+        assert cart_resp.status_code == 200
+        cart_data = cart_resp.json()
+        assert cart_data["discount"] > 0
+        print("Cart workflow successful. Total after discount: ₹", cart_data["total"])
+    finally:
+        # Always clear test cart items so demo login starts with an empty cart
+        client.post("/cart/clear?confirmed=true", headers=headers)
 
 
 def test_chat_ai():

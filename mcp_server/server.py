@@ -88,15 +88,17 @@ async def check_stock(product_id: int, quantity: int = 1) -> str:
 async def get_recommendations(
     product_id: Optional[int] = None,
     user_id: Optional[str] = None,
+    query: Optional[str] = None,
     limit: int = 4
 ) -> str:
-    """Get tailored product recommendations based on a current product or customer context.
+    """Get tailored product recommendations based on a current product, search query, or customer context.
     Use when customer asks 'what goes well with this?' or 'recommend something for me'."""
     async with AsyncSessionLocal() as session:
         recs = await CatalogService.get_recommendations(
             session=session,
             product_id=product_id,
             user_id=user_id,
+            query=query,
             limit=limit
         )
         return json.dumps(recs)

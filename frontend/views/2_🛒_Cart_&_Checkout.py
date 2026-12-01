@@ -4,19 +4,13 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from api_client import api
+from auth_helper import restore_session, hide_sidebar_css, sync_auth_cookie
 
-st.set_page_config(page_title="Cart & Checkout", page_icon="🛒", layout="wide")
+is_auth = restore_session()
 
-if not st.session_state.get("token") or not st.session_state.get("user"):
-    st.markdown("""
-    <style>
-        [data-testid="stSidebar"], 
-        [data-testid="stSidebarCollapsedControl"], 
-        section[data-testid="stSidebar"] {
-            display: none !important;
-        }
-    </style>
-    """, unsafe_allow_html=True)
+if not is_auth:
+    hide_sidebar_css()
+    sync_auth_cookie()
     st.warning("🔒 Please sign in to view your cart and checkout.")
     if st.button("Go to Sign In", type="primary"):
         st.switch_page("💬_Chat.py")

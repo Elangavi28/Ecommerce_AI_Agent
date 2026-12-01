@@ -20,7 +20,7 @@ from database.schemas import (
 from database.services import (
     CatalogService, CartService, CheckoutService, OrderService, ChatHistoryService
 )
-from backend.auth import hash_password, verify_password, create_access_token, get_current_user
+from backend.auth import hash_password, verify_password, create_access_token, get_current_user, require_current_user
 from agents.crew import run_shopping_crew
 
 app = FastAPI(
@@ -105,6 +105,12 @@ async def login(req: UserLogin, session: AsyncSession = Depends(get_db)):
         token_type="bearer",
         user=UserResponse.model_validate(user)
     )
+
+
+@app.get("/auth/me", response_model=UserResponse, tags=["Auth"])
+async def get_me(current_user: User = Depends(require_current_user)):
+    """Validate active JWT token and return the signed-in user profile."""
+    return UserResponse.model_validate(current_user)
 
 
 # -------------------------------------------------------------

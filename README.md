@@ -195,7 +195,7 @@ Agent_Ecommerce/
 ├── frontend/                   # Streamlit Multi-Page Web App
 │   ├── 💬_Chat.py              # Main conversational concierge interface
 │   ├── api_client.py           # HTTP client communicating with FastAPI
-│   └── pages/
+│   └── views/
 │       ├── 1_🛍️_Catalog.py     # Filterable product grid with instant 'Add to Cart'
 │       ├── 2_🛒_Cart_&_Checkout.py # Cart drawer, coupon input, checkout button
 │       ├── 3_📦_My_Orders.py   # Historical orders with localized IST timestamps

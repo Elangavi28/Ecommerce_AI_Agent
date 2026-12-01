@@ -86,11 +86,15 @@ def check_stock_tool(product_id: int, quantity: int = 1) -> str:
 # -------------------------------------------------------------
 
 @tool("get_recommendations")
-def get_recommendations_tool(product_id: Optional[int] = None, limit: int = 4) -> str:
-    """Get product recommendations matching a given product ID or popular recommendations.
+def get_recommendations_tool(
+    product_id: Optional[int] = None,
+    query: Optional[str] = None,
+    limit: int = 4
+) -> str:
+    """Get product recommendations matching a given product ID, product query, or popular recommendations.
     Returns JSON list of recommended products."""
     uid = current_user_id_ctx.get()
-    return _run_async(mcp_get_recommendations(product_id=product_id, user_id=uid, limit=limit))
+    return _run_async(mcp_get_recommendations(product_id=product_id, user_id=uid, query=query, limit=limit))
 
 
 # -------------------------------------------------------------
