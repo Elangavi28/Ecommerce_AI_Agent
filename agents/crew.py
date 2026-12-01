@@ -1,6 +1,12 @@
 import os
 os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
 os.environ["OTEL_SDK_DISABLED"] = "true"
+if os.getenv("VERCEL"):
+    os.environ.setdefault("HOME", "/tmp")
+    os.environ.setdefault("XDG_CONFIG_HOME", "/tmp/.config")
+    os.environ.setdefault("XDG_DATA_HOME", "/tmp/.local/share")
+    os.environ.setdefault("XDG_CACHE_HOME", "/tmp/.cache")
+    os.environ.setdefault("CREWAI_STORAGE_DIR", "/tmp/crewai")
 import json
 import logging
 from typing import List, Dict, Any, Optional

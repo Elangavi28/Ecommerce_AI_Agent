@@ -11,11 +11,18 @@ DATABASE_URL = os.getenv(
     "DATABASE_URL",
     "postgresql+asyncpg://postgres:Elangavi28@localhost:5432/ecommerce"
 )
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+asyncpg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
+
 DATABASE_URL_SYNC = os.getenv(
     "DATABASE_URL_SYNC",
     "postgresql+psycopg2://postgres:Elangavi28@localhost:5432/ecommerce"
 )
-if DATABASE_URL_SYNC.startswith("postgresql://"):
+if DATABASE_URL_SYNC.startswith("postgres://"):
+    DATABASE_URL_SYNC = DATABASE_URL_SYNC.replace("postgres://", "postgresql+psycopg2://", 1)
+elif DATABASE_URL_SYNC.startswith("postgresql://"):
     DATABASE_URL_SYNC = DATABASE_URL_SYNC.replace("postgresql://", "postgresql+psycopg2://", 1)
 
 # Async Engine and Session with NullPool to be event-loop safe
